@@ -1,0 +1,38 @@
+#!/bin/bash
+# dsp-ocr {{ROLE}} bootstrap (EC2 user-data).
+# Contains NO credentials: the instance profile role gives this node short-lived credentials via IMDSv2.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+export HOME=/root
+# log to a file and to the serial console (visible with: aws ec2 get-console-output --instance-id ...)
+exec > >(tee -a /var/log/dsp-ocr.log | logger -t dsp-ocr -s 2>/dev/console) 2>&1
+echo "[bootstrap] $(date -Is) starting {{ROLE}}"
+
+{{INSTALL}}
+
+mkdir -p /opt/dsp-ocr && cd /opt/dsp-ocr || exit 1
+for i in $(seq 1 30); do
+  aws s3 cp "s3://{{BUCKET}}/{{JAR_KEY}}" app.jar --region {{REGION}} --only-show-errors && break
+  echo "[bootstrap] jar download failed (attempt $i), retrying"
+  sleep 5
+done
+
+if [ -s app.jar ]; then
+  crashes=0
+  # restart the JVM if it crashes; exit code 0 means "finished on purpose"
+  while true; do
+    java {{JVM_OPTS}} -cp app.jar {{MAIN_CLASS}} {{ARGS}}
+    code=$?
+    echo "[bootstrap] $(date -Is) {{ROLE}} exited with code $code"
+    [ "$code" -eq 0 ] && break
+    # 3 = this node cannot work at all (e.g. OCR engine missing): retrying is pointless
+    if [ "$code" -eq 3 ]; then echo "[bootstrap] fatal configuration error, giving up"; break; fi
+    crashes=$((crashes + 1))
+    if [ "$crashes" -ge 10 ]; then echo "[bootstrap] too many crashes, giving up"; break; fi
+    sleep 5
+  done
+else
+  echo "[bootstrap] could not download the application jar"
+fi
+
+# InstanceInitiatedShutdownBehavior=terminate: powering off terminates the node, so nothing is left running.
+shutdown -h now
